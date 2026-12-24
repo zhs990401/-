@@ -94,6 +94,22 @@ class GroupTests(unittest.TestCase):
         self.assertFalse(r['matched'])
         self.assertIn('计算上限', r['warnings'][0])
 
+    def test_project_twenty_parts_both_directions(self):
+        for sign in (1, -1):
+            datasets = [ds([row(sign * 210, other='B')], project='A'),
+                        ds([row(-sign * n, other='A') for n in range(1, 21)], project='B')]
+            def run(limit):
+                return reconcile_projects(dict(datasets=datasets, options=dict(oneToMany=True, maxParts=limit)))
+            self.assertFalse(run(19)['matched'])
+            self.assertEqual(len(run(20)['matched']), 1)
+            with self.assertRaises(ValueError):
+                run(21)
+
+    def test_twenty_equal_parts_and_alternative_split(self):
+        pieces = [row(5)] * 20
+        self.assertEqual(len(bank([row(100)], pieces, maxParts=20)['matched']), 1)
+        self.assertFalse(bank([row(100)], pieces + [row(10)], maxParts=20)['matched'])
+
     def test_one_to_one_precedes_group_search(self):
         r = bank([row(100)], [row(100), row(60), row(40)])
         self.assertEqual(len(r['matched']), 1)

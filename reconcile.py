@@ -3,7 +3,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from itertools import combinations
+from itertools import accumulate
 import re
 
 DEFAULT_FEE_KEYWORDS = '手续费,汇划费,结算费,账户管理费,网银服务费,银行工本费'
@@ -98,8 +98,8 @@ def settings(options):
     if tolerance != 'unlimited' and not 0 <= tolerance <= 31:
         raise ValueError('日期容差必须为无限制或 0 至 31 天')
     max_parts = int(options.get('maxParts', 5))
-    if not 2 <= max_parts <= 5:
-        raise ValueError('一笔对多笔的拆分上限必须在 2 至 5 笔之间')
+    if not 2 <= max_parts <= 20:
+        raise ValueError('一笔对多笔的拆分上限必须在 2 至 20 笔之间')
     keywords = [s.strip() for s in re.split(r'[,，;；\n]', str(options.get('feeKeywords', DEFAULT_FEE_KEYWORDS))) if s.strip()]
     if len(keywords) > 30 or any(len(k) > 40 for k in keywords):
         raise ValueError('手续费关键词最多 30 个，每个最多 40 字')
@@ -137,6 +137,7 @@ def group_search(left, right, remaining_l, remaining_r, options):
     """
     factor = -1 if options['direction'] == 'reverse' else 1
     limit, days, budget = options['maxParts'], options['days'], GROUP_BUDGET
+    candidate_limit = GROUP_CANDIDATES if limit <= 5 else 40
     blocked_l, blocked_r, proposals = set(), set(), set()
 
     def meta(r, f, use_ref):
@@ -175,23 +176,39 @@ def group_search(left, right, remaining_l, remaining_r, options):
             for pool in pools:
                 # Constituents are strictly smaller than the anchor, same sign.
                 size = bisect_right(pool, (target_amount - 1, float('inf')))
-                if len(candidates) + size > GROUP_CANDIDATES:
-                    return [], set(remaining_l), set(remaining_r), '组合候选超过 18 条，本轮组合审核未自动配对；请缩小日期范围或按账户/参考号拆分'
+                if len(candidates) + size > candidate_limit:
+                    return [], set(remaining_l), set(remaining_r), f'组合候选超过 {candidate_limit} 条，本轮组合审核未自动配对；请缩小日期范围或按账户/参考号拆分'
                 candidates.extend(pool[:size])
+            if len(candidates) < 2:
+                continue
+            values = sorted(value for value, _ in candidates)
+            totals = list(accumulate(values, initial=0))
             solutions = set()
-            for count in range(2, min(limit, len(candidates)) + 1):
-                for combo in combinations(candidates, count):
-                    budget -= 1
-                    if budget < 0:
-                        return [], set(remaining_l), set(remaining_r), '组合搜索达到计算上限，本轮组合审核未自动配对；请缩小期间或按账户/参考号拆分'
-                    if sum(value for value, _ in combo) == target_amount:
-                        # Swapping equal-valued source rows is the same amount
-                        # pattern, not a second business-level split proposal.
-                        solutions.add(tuple(sorted(value for value, _ in combo)))
-                        if len(solutions) == 2:
-                            break
-                if len(solutions) == 2:
-                    break
+
+            def search(end, needed, parts):
+                nonlocal budget
+                budget -= 1
+                if budget < 0:
+                    return
+                if needed == 0:
+                    solutions.add(parts[::-1])
+                    return
+                slots = limit - len(parts)
+                # Even the largest remaining amounts cannot reach the target.
+                if needed > totals[end] - totals[max(0, end - slots)]:
+                    return
+                for k in range(end - 1, -1, -1):
+                    # Equal rows are interchangeable at this depth.
+                    if k + 1 < end and values[k] == values[k + 1]:
+                        continue
+                    if values[k] <= needed:
+                        search(k, needed - values[k], parts + (values[k],))
+                        if budget < 0 or len(solutions) == 2:
+                            return
+
+            search(len(values), target_amount, ())
+            if budget < 0:
+                return [], set(remaining_l), set(remaining_r), '组合搜索达到计算上限，本轮组合审核未自动配对；请缩小期间或按账户/参考号拆分'
             if len(solutions) > 1:
                 (blocked_l if is_left else blocked_r).add(i)
                 (blocked_r if is_left else blocked_l).update(j for _, j in candidates)
